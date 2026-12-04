@@ -1,8 +1,8 @@
 'use strict';
 
 /* Версия приложения. При каждом выпуске менять здесь и в sw.js (VERSION), и дописывать CHANGELOG.md. */
-const APP_VERSION = '1.5';
-const APP_DATE = '27.11.2026';
+const APP_VERSION = '1.6';
+const APP_DATE = '04.12.2026';
 
 /* ================= хранилище (IndexedDB) ================= */
 const DB_NAME = 'expense-tracker';
@@ -69,7 +69,7 @@ const dbPutRaw = (store, value) => dbTx([store], 'readwrite', (t) => { t.objectS
 /* ================= состояние ================= */
 const S = {
   tx: [], categories: [], accounts: [], settings: {},
-  input: '', date: todayStr(), tab: 'add',
+  input: '', date: todayStr(), tab: 'add', kind: 'expense',
   period: 'month', cursor: todayStr(), listLimit: 150,
   filterAcc: '', query: '', openCat: '',
 };
@@ -79,6 +79,8 @@ const DEFAULT_CATEGORIES = [
   ['Связь', '📱'], ['Здоровье', '💊'], ['Одежда', '👕'], ['Развлечения', '🎬'],
   ['Подарки', '🎁'], ['Красота', '💈'], ['Обучение', '📚'], ['Другое', '📦'],
 ];
+/* категории доходов: постоянные id, чтобы два устройства не создали дубли при синхронизации */
+const INCOME_CATEGORIES = [['inc-salary', 'Зарплата', '💰', '#81C784'], ['inc-refund', 'Возврат', '↩️', '#4FC3F7'], ['inc-other', 'Прочий доход', '➕', '#4DB6AC']];
 const DEFAULT_ACCOUNTS = ['Наличные', 'МБАНК'];
 const DEFAULT_RATE = 87.5;
 const PALETTE = ['#FF8A65', '#FFC531', '#4FC3F7', '#81C784', '#BA68C8', '#F06292', '#4DB6AC', '#9575CD', '#FFB74D', '#7986CB', '#A1887F', '#90A4AE'];
@@ -121,6 +123,18 @@ async function load() {
     S.settings.seeded = true;
     S.settings.usdRate = DEFAULT_RATE;
   }
+  if (!S.settings.incomeSeeded) {
+    const add = INCOME_CATEGORIES.filter(([id]) => !S.categories.some((c) => c.id === id))
+      .map(([id, name, emoji, color], i) => ({ id, name, emoji, color, kind: 'income', order: 1000 + i }));
+    await dbTx(['categories', 'settings', 'outbox'], 'readwrite', (t) => {
+      /* Отметка для облака нужна только уже вошедшему устройству (до входа всё локальное отправит первое слияние).
+         Время отметки старое: если в облаке эти категории уже есть или удалены, облако главнее. */
+      add.forEach((c) => { t.objectStore('categories').put(c); if (S.settings.syncUser) mark(t, 'categories', c.id, false, 1); });
+      t.objectStore('settings').put({ key: 'incomeSeeded', value: true });
+    });
+    S.categories.push(...add);
+    S.settings.incomeSeeded = true;
+  }
   if (!S.settings.usdRate) S.settings.usdRate = DEFAULT_RATE;
   if (!activeAccounts().some((a) => a.id === S.settings.account)) {
     S.settings.account = (activeAccounts()[0] || {}).id;
@@ -129,19 +143,60 @@ async function load() {
 }
 
 const activeAccounts = () => S.accounts.filter((a) => !a.archived).sort((a, b) => a.order - b.order);
-const activeCategories = () => S.categories.filter((c) => !c.archived);
+const catKind = (c) => (c && c.kind === 'income' ? 'income' : 'expense');
+const activeCategories = (kind) => S.categories.filter((c) => !c.archived && catKind(c) === (kind || 'expense'));
+
+/* ================= типы операций и баланс =================
+   type: нет или 'expense' — расход, 'income' — доход,
+   'transfer' — перевод (accountId → toAccountId, зачислено toAmount в toCurrency, если валюта другая),
+   'adjust' — поправка при сверке остатка (dir: 1 или -1).
+   Баланс нигде не хранится: он всегда считается из операций. */
+const txType = (t) => t.type || 'expense';
+const isExpense = (t) => !t.type || t.type === 'expense';
+const expenses = () => S.tx.filter(isExpense);
+function txEffects(t) {
+  const k = txType(t);
+  if (k === 'expense') return [[t.accountId, t.currency, -t.amount]];
+  if (k === 'income') return [[t.accountId, t.currency, t.amount]];
+  if (k === 'adjust') return [[t.accountId, t.currency, (t.dir < 0 ? -1 : 1) * t.amount]];
+  const out = [];
+  if (t.accountId) out.push([t.accountId, t.currency, -t.amount]);
+  if (t.toAccountId) out.push([t.toAccountId, t.toCurrency || t.currency, t.toAmount > 0 ? t.toAmount : t.amount]);
+  return out;
+}
+/* { id счёта: { KGS, USD, tracked } }; upTo — дата включительно, если нужен остаток на день */
+function balances(upTo) {
+  const b = {};
+  const get = (id) => b[id] || (b[id] = { KGS: 0, USD: 0, tracked: false });
+  for (const t of S.tx) {
+    const fx = txEffects(t);
+    if (!isExpense(t)) fx.forEach(([id]) => { get(id).tracked = true; });
+    if (upTo && t.date > upTo) continue;
+    for (const [id, cur, d] of fx) get(id)[cur] += d;
+  }
+  for (const id in b) { b[id].KGS = round2(b[id].KGS); b[id].USD = round2(b[id].USD); }
+  return b;
+}
+const accBalance = (id, all) => (all || balances())[id] || { KGS: 0, USD: 0, tracked: false };
+function balanceText(x) {
+  const parts = [];
+  if (x.KGS || !x.USD) parts.push(money(x.KGS, 'KGS'));
+  if (x.USD) parts.push(money(x.USD, 'USD'));
+  return parts.join(' · ');
+}
 const catById = (id) => S.categories.find((c) => c.id === id) || { name: 'Без категории', emoji: '❔' };
 const accById = (id) => S.accounts.find((a) => a.id === id) || { name: 'Без счёта' };
 
 /* Категории: чаще используемые за 60 дней выше, при равенстве — недавние. */
-function sortedCategories() {
+function sortedCategories(kind) {
   const since = dateStr(new Date(Date.now() - 60 * 864e5));
   const count = {}, last = {};
   for (const t of S.tx) {
+    if (!t.categoryId) continue;
     if (t.date >= since) count[t.categoryId] = (count[t.categoryId] || 0) + 1;
     if (!last[t.categoryId] || t.ts > last[t.categoryId]) last[t.categoryId] = t.ts;
   }
-  return activeCategories().sort((a, b) =>
+  return activeCategories(kind).sort((a, b) =>
     (count[b.id] || 0) - (count[a.id] || 0) || (last[b.id] || 0) - (last[a.id] || 0) || a.order - b.order);
 }
 
@@ -175,6 +230,7 @@ function dayLabel(s) {
   return d.getDate() + ' ' + MONTHS_GEN[d.getMonth()] + year + ', ' + WEEKDAYS[d.getDay()];
 }
 function sumKgs(list) { return round2(list.reduce((a, t) => a + t.amountKgs, 0)); }
+const signed = (n, c) => (n > 0 ? '+' : '') + money(n, c);
 
 const $ = (id) => document.getElementById(id);
 
@@ -190,7 +246,17 @@ function renderAdd() {
     b.setAttribute('aria-checked', on);
   });
 
-  $('cats').innerHTML = sortedCategories().map((c) =>
+  const income = S.kind === 'income';
+  $('kind-chip').textContent = income ? 'Доход' : 'Расход';
+  $('kind-chip').classList.toggle('income', income);
+  $('kind-chip').setAttribute('aria-pressed', income);
+  $('amount').classList.toggle('income', income);
+  $('cats').setAttribute('aria-label', income ? 'Категория дохода. Нажатие сохраняет доход' : 'Категория. Нажатие сохраняет расход');
+  const bal = accBalance(S.settings.account);
+  $('acc-balance').hidden = !bal.tracked;
+  $('acc-balance').textContent = 'Остаток: ' + balanceText(bal);
+
+  $('cats').innerHTML = sortedCategories(S.kind).map((c) =>
     `<button type="button" class="cat" data-cat="${esc(c.id)}" style="--c:${catColor(c)}"><span class="em">${esc(c.emoji || '•')}</span><span class="nm">${esc(c.name)}</span></button>`
   ).join('');
 
@@ -201,10 +267,10 @@ function renderAdd() {
   $('date-input').max = todayStr();
 
   const today = todayStr();
-  $('sum-today').textContent = money(sumKgs(S.tx.filter((t) => t.date === today)), 'KGS');
+  $('sum-today').textContent = money(sumKgs(expenses().filter((t) => t.date === today)), 'KGS');
   const mName = MONTHS[new Date().getMonth()];
   $('sum-month-label').textContent = mName[0].toUpperCase() + mName.slice(1);
-  $('sum-month').textContent = money(sumKgs(S.tx.filter((t) => t.date.startsWith(today.slice(0, 7)))), 'KGS');
+  $('sum-month').textContent = money(sumKgs(expenses().filter((t) => t.date.startsWith(today.slice(0, 7)))), 'KGS');
   renderAmount();
 }
 
@@ -254,11 +320,13 @@ async function saveQuick(categoryId) {
   }
   const currency = S.settings.currency;
   const rate = currency === 'USD' ? S.settings.usdRate : 1;
+  const income = S.kind === 'income';
   const t = {
     id: uid(), amount, currency, rate, amountKgs: round2(amount * rate),
     categoryId, accountId: S.settings.account, date: S.date, ts: Date.now(),
     note: $('note').value.trim(),
   };
+  if (income) t.type = 'income';
   try {
     await dbPut('tx', t);
   } catch (e) {
@@ -267,15 +335,17 @@ async function saveQuick(categoryId) {
   }
   S.tx.push(t);
   S.input = '';
+  S.kind = 'expense'; /* доход вводится редко: после него экран снова готов к расходам */
   $('note').value = '';
   $('note').blur();
-  renderAdd();
-  toast('Сохранено: ' + money(amount, currency) + ', ' + catById(categoryId).name, 'Отменить', async () => {
+  refresh();
+  toast((income ? 'Доход: +' : 'Сохранено: ') + money(amount, currency) + ', ' + catById(categoryId).name, 'Отменить', async () => {
     await dbDel('tx', t.id);
     S.tx = S.tx.filter((x) => x.id !== t.id);
     S.input = String(amount).replace('.', ',');
-    renderAdd();
-    toast('Расход отменён');
+    S.kind = income ? 'income' : 'expense';
+    refresh();
+    toast(income ? 'Доход отменён' : 'Расход отменён');
   });
 }
 
@@ -368,14 +438,35 @@ $('sheet-back').addEventListener('click', async (ev) => {
 function txSorted() {
   return S.tx.slice().sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : b.ts - a.ts));
 }
+const OUTSIDE = 'вне учёта';
+function txTitle(t) {
+  const k = txType(t);
+  return k === 'transfer' ? 'Перевод' : k === 'adjust' ? 'Сверка остатка' : catById(t.categoryId).name;
+}
 function txRow(t) {
-  const c = catById(t.categoryId);
-  const sub = [accById(t.accountId).name, t.note].filter(Boolean).join(', ');
+  const k = txType(t);
   const usd = t.currency === 'USD';
+  let c = catById(t.categoryId), sub, sum, cls = '';
+  if (k === 'transfer') {
+    c = { emoji: '🔁', color: '#90A4AE', id: 'x' };
+    const from = t.accountId ? accById(t.accountId).name : OUTSIDE, to = t.toAccountId ? accById(t.toAccountId).name : OUTSIDE;
+    sub = [from + ' → ' + to, t.note].filter(Boolean).join(', ');
+    sum = money(t.amount, t.currency) + (t.toAmount > 0 ? `<small>→ ${money(t.toAmount, t.toCurrency)}</small>` : '');
+    cls = ' muted';
+  } else if (k === 'adjust') {
+    c = { emoji: '⚖️', color: '#90A4AE', id: 'x' };
+    sub = [accById(t.accountId).name, t.note].filter(Boolean).join(', ');
+    sum = signed((t.dir < 0 ? -1 : 1) * t.amount, t.currency);
+    cls = ' muted';
+  } else {
+    sub = [accById(t.accountId).name, t.note].filter(Boolean).join(', ');
+    sum = (k === 'income' ? '+' : '') + money(t.amount, t.currency) + (usd ? `<small>${money(t.amountKgs, 'KGS')}</small>` : '');
+    if (k === 'income') cls = ' plus';
+  }
   return `<button type="button" class="row" data-tx="${esc(t.id)}">
     <span class="em" style="--c:${catColor(c)}">${esc(c.emoji || '•')}</span>
-    <span class="mid"><span class="t">${esc(c.name)}</span><span class="s">${esc(sub)}</span></span>
-    <span class="sum">${usd ? money(t.amount, 'USD') : money(t.amount, 'KGS')}${usd ? `<small>${money(t.amountKgs, 'KGS')}</small>` : ''}</span>
+    <span class="mid"><span class="t">${esc(txTitle(t))}</span><span class="s">${esc(sub)}</span></span>
+    <span class="sum${cls}">${sum}</span>
   </button>`;
 }
 function renderList() {
@@ -398,15 +489,15 @@ function renderList() {
 function renderListBody() {
   const q = S.query.trim().toLowerCase();
   const all = txSorted().filter((t) =>
-    (!S.filterAcc || t.accountId === S.filterAcc) &&
-    (!q || catById(t.categoryId).name.toLowerCase().includes(q) || (t.note || '').toLowerCase().includes(q)));
+    (!S.filterAcc || t.accountId === S.filterAcc || t.toAccountId === S.filterAcc) &&
+    (!q || txTitle(t).toLowerCase().includes(q) || (t.note || '').toLowerCase().includes(q)));
   const body = $('list-body');
   if (!all.length) {
     body.innerHTML = '<div class="empty"><b>Ничего не найдено</b>Измените поиск или выберите «Все счета».</div>';
     return;
   }
   const totals = {};
-  for (const t of all) totals[t.date] = (totals[t.date] || 0) + t.amountKgs;
+  for (const t of all) if (isExpense(t)) totals[t.date] = (totals[t.date] || 0) + t.amountKgs;
   const shown = all.slice(0, S.listLimit);
   const out = [];
   let day = null;
@@ -414,7 +505,7 @@ function renderListBody() {
     if (t.date !== day) {
       if (day !== null) out.push('</div>');
       day = t.date;
-      out.push(`<div class="day-head"><span>${esc(dayLabel(day))}</span><b>${money(totals[day], 'KGS')}</b></div><div class="card">`);
+      out.push(`<div class="day-head"><span>${esc(dayLabel(day))}</span><b>${totals[day] ? money(totals[day], 'KGS') : ''}</b></div><div class="card">`);
     }
     out.push(txRow(t));
   }
@@ -426,14 +517,19 @@ function renderListBody() {
 function editTx(id) {
   const t = S.tx.find((x) => x.id === id);
   if (!t) return;
-  const cats = S.categories.filter((c) => !c.archived || c.id === t.categoryId).sort((a, b) => a.order - b.order);
+  const kind = txType(t);
+  if (kind === 'transfer') return editTransfer(t);
+  if (kind === 'adjust') return editAdjust(t);
+  const income = kind === 'income';
+  const W = income ? ['доход', 'Доход'] : ['расход', 'Расход'];
+  const cats = S.categories.filter((c) => (!c.archived && catKind(c) === kind) || c.id === t.categoryId).sort((a, b) => a.order - b.order);
   const accs = S.accounts.filter((a) => !a.archived || a.id === t.accountId).sort((a, b) => a.order - b.order);
   openSheet({
-    title: 'Изменить расход',
+    title: 'Изменить ' + W[0],
     fields: [
       [{ name: 'amount', label: 'Сумма', type: 'decimal', value: String(t.amount).replace('.', ',') },
        { name: 'currency', label: 'Валюта', type: 'select', value: t.currency, options: [['KGS', 'Сом'], ['USD', 'Доллар']] }],
-      { name: 'rate', label: 'Курс доллара (нужен только для расходов в $)', type: 'decimal', value: String(t.currency === 'USD' ? t.rate : S.settings.usdRate).replace('.', ',') },
+      { name: 'rate', label: 'Курс доллара (нужен только для сумм в $)', type: 'decimal', value: String(t.currency === 'USD' ? t.rate : S.settings.usdRate).replace('.', ',') },
       [{ name: 'categoryId', label: 'Категория', type: 'select', value: t.categoryId, options: cats.map((c) => [c.id, (c.emoji ? c.emoji + ' ' : '') + c.name]) },
        { name: 'accountId', label: 'Счёт', type: 'select', value: t.accountId, options: accs.map((a) => [a.id, a.name]) }],
       { name: 'date', label: 'Дата', type: 'date', value: t.date },
@@ -457,17 +553,182 @@ function editTx(id) {
       refresh();
       toast('Изменения сохранены');
     },
-    deleteLabel: 'Удалить расход',
+    deleteLabel: 'Удалить ' + W[0],
     onDelete: async () => {
       await dbDel('tx', t.id);
       S.tx = S.tx.filter((x) => x.id !== t.id);
       refresh();
-      toast('Расход удалён', 'Вернуть', async () => {
+      toast(W[1] + ' удалён', 'Вернуть', async () => {
         await dbPut('tx', t);
         S.tx.push(t);
         refresh();
       });
     },
+  });
+}
+
+/* ================= счета и баланс ================= */
+function renderAccounts() {
+  const v = $('view-accounts');
+  const all = balances();
+  const accs = activeAccounts();
+  const tot = { KGS: 0, USD: 0 };
+  accs.forEach((a) => { const b = accBalance(a.id, all); if (b.tracked) { tot.KGS += b.KGS; tot.USD += b.USD; } });
+  tot.KGS = round2(tot.KGS); tot.USD = round2(tot.USD);
+  const any = accs.some((a) => accBalance(a.id, all).tracked);
+  const rows = accs.map((a) => {
+    const b = accBalance(a.id, all);
+    return `<div class="row acc-row">
+      <button type="button" class="mid" data-acc-open="${esc(a.id)}" aria-label="История по счёту ${esc(a.name)}">
+        <span class="t">${esc(a.name)}</span>
+        <span class="s">${b.tracked ? 'Операции по счёту' : 'Остаток не задан'}</span>
+      </button>
+      ${b.tracked ? `<span class="sum${b.KGS < 0 || b.USD < 0 ? ' neg' : ''}">${money(b.KGS, 'KGS')}${b.USD ? `<small class="usd">${money(b.USD, 'USD')}</small>` : ''}</span>` : ''}
+      <button type="button" class="chip" data-reconcile="${esc(a.id)}">${b.tracked ? 'Сверить' : 'Указать остаток'}</button>
+    </div>`;
+  }).join('');
+  v.innerHTML = `<h1>Счета</h1>
+    <div class="total-card">
+      <small>Всего на счетах</small>
+      ${any ? `<b>${money(tot.KGS, 'KGS')}</b>${tot.USD ? `<b class="usd">${money(tot.USD, 'USD')}</b><small>вместе примерно ${money(tot.KGS + tot.USD * S.settings.usdRate, 'KGS')} по курсу ${fmt(S.settings.usdRate)}</small>` : ''}`
+        : '<b class="none">остатки не заданы</b>'}
+    </div>
+    <div class="card">${rows}
+      <button type="button" class="row" data-acc-add><span class="mid"><span class="t">+ Добавить счёт или банк</span></span></button>
+    </div>
+    <p></p>
+    <button type="button" class="btn light" data-transfer>Перевод между счетами</button>
+    <p class="hint">${any ? 'Остаток считается сам: стартовая сумма плюс доходы минус расходы. Если он разошёлся с реальным, нажмите «Сверить» и введите, сколько на счёте на самом деле.'
+      : 'Нажмите «Указать остаток» и введите, сколько сейчас на счёте. Дальше остаток будет считаться сам: плюс доходы, минус расходы.'} Перевод (например, сняли наличные с карты) не считается расходом.</p>`;
+}
+
+/* поправка остатка: одна запись на валюту, только если есть разница (или остаток задаётся впервые) */
+function adjustTx(accountId, currency, delta, date, note) {
+  const amount = round2(Math.abs(delta));
+  const rate = currency === 'USD' ? S.settings.usdRate : 1;
+  return {
+    id: uid(), type: 'adjust', dir: delta < 0 ? -1 : 1, amount, currency, rate, amountKgs: round2(amount * rate),
+    accountId, date: date || todayStr(), ts: Date.now(), note: note || '',
+  };
+}
+async function saveTxs(list) {
+  if (!list.length) return;
+  await dbTx(['tx', 'outbox'], 'readwrite', (t) => {
+    list.forEach((x) => { t.objectStore('tx').put(x); mark(t, 'tx', x.id); });
+  });
+  S.tx.push(...list);
+  syncKick();
+}
+function reconcile(id) {
+  const a = S.accounts.find((x) => x.id === id);
+  if (!a) return;
+  const b = accBalance(id);
+  const show = (n) => String(n).replace('.', ',');
+  openSheet({
+    title: (b.tracked ? 'Сверить: ' : 'Остаток: ') + a.name,
+    saveLabel: b.tracked ? 'Сверить' : 'Сохранить остаток',
+    fields: [[
+      { name: 'kgs', label: 'Сейчас на счёте, сом', type: 'decimal', value: b.tracked ? show(b.KGS) : '', placeholder: '0' },
+      { name: 'usd', label: 'Сейчас на счёте, $', type: 'decimal', value: b.tracked && b.USD ? show(b.USD) : '', placeholder: '0' },
+    ]],
+    note: b.tracked ? 'Введите, сколько на счёте на самом деле. Разница запишется в историю как «Сверка остатка» и не попадёт в расходы и доходы.'
+      : 'Введите, сколько на счёте прямо сейчас. Уже записанные расходы в этой сумме учтены, дважды они не вычтутся. Доллары можно не заполнять.',
+    onSave: async (v) => {
+      const list = [];
+      for (const [key, cur] of [['kgs', 'KGS'], ['usd', 'USD']]) {
+        if (v[key] === '') continue;
+        const n = round2(parseNum(v[key]));
+        if (!Number.isFinite(n)) return 'Введите сумму числом, например 12500.';
+        const delta = round2(n - b[cur]);
+        if (delta) list.push(adjustTx(id, cur, delta, null, b.tracked ? '' : 'Стартовый остаток'));
+      }
+      /* остаток задаётся впервые и совпал с расчётным: нулевая запись, чтобы счёт считался настроенным */
+      if (!list.length && !b.tracked) list.push(adjustTx(id, 'KGS', 0, null, 'Стартовый остаток'));
+      await saveTxs(list);
+      refresh();
+      toast(!list.length ? 'Остаток совпадает, поправка не нужна'
+        : b.tracked ? 'Остаток исправлен: ' + list.map((x) => signed(x.dir * x.amount, x.currency)).join(', ') : 'Остаток сохранён');
+    },
+  });
+}
+function editAdjust(t) {
+  openSheet({
+    title: 'Сверка остатка',
+    fields: [
+      { name: 'delta', label: 'Поправка, ' + (t.currency === 'USD' ? '$' : 'сом') + ' (с минусом, если денег оказалось меньше)', type: 'text', value: String((t.dir < 0 ? -1 : 1) * t.amount).replace('.', ',') },
+      { name: 'date', label: 'Дата', type: 'date', value: t.date },
+    ],
+    note: 'Счёт: ' + accById(t.accountId).name + '. Эта запись меняет только остаток счёта.',
+    onSave: async (v) => {
+      const d = round2(parseNum(v.delta.replace('−', '-')));
+      if (!Number.isFinite(d)) return 'Введите поправку числом, например -500.';
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(v.date)) return 'Выберите дату.';
+      const next = Object.assign({}, t, { dir: d < 0 ? -1 : 1, amount: Math.abs(d), amountKgs: round2(Math.abs(d) * (t.rate || 1)), date: v.date });
+      await dbPut('tx', next);
+      S.tx[S.tx.indexOf(t)] = next;
+      refresh();
+      toast('Изменения сохранены');
+    },
+    deleteLabel: 'Удалить поправку',
+    onDelete: () => removeTx(t, 'Поправка удалена'),
+  });
+}
+async function removeTx(t, text) {
+  await dbDel('tx', t.id);
+  S.tx = S.tx.filter((x) => x.id !== t.id);
+  refresh();
+  toast(text, 'Вернуть', async () => {
+    await dbPut('tx', t);
+    S.tx.push(t);
+    refresh();
+  });
+}
+
+/* перевод между счетами; t — существующая запись или null */
+function editTransfer(t) {
+  const accs = S.accounts.filter((a) => !a.archived || (t && (a.id === t.accountId || a.id === t.toAccountId))).sort((a, b) => a.order - b.order);
+  const opts = accs.map((a) => [a.id, a.name]);
+  if (t && (!t.accountId || !t.toAccountId)) opts.push(['', 'Вне учёта']);
+  const from = t ? t.accountId : S.settings.account;
+  const to = t ? t.toAccountId : (accs.find((a) => a.id !== from) || accs[0]).id;
+  const show = (n) => (n ? String(n).replace('.', ',') : '');
+  openSheet({
+    title: t ? 'Изменить перевод' : 'Перевод между счетами',
+    saveLabel: t ? 'Сохранить' : 'Перевести',
+    fields: [
+      [{ name: 'from', label: 'Откуда', type: 'select', value: from, options: opts },
+       { name: 'to', label: 'Куда', type: 'select', value: to, options: opts }],
+      [{ name: 'amount', label: 'Сумма', type: 'decimal', value: t ? show(t.amount) : '' },
+       { name: 'currency', label: 'Валюта', type: 'select', value: t ? t.currency : 'KGS', options: [['KGS', 'Сом'], ['USD', 'Доллар']] }],
+      { name: 'toAmount', label: 'Получено в другой валюте (только при обмене)', type: 'decimal', value: t ? show(t.toAmount) : '', placeholder: 'Пусто, если валюта та же' },
+      { name: 'date', label: 'Дата', type: 'date', value: t ? t.date : todayStr() },
+      { name: 'note', label: 'Заметка', type: 'text', value: t ? t.note || '' : '', maxlength: 120 },
+    ],
+    note: 'Перевод не считается расходом. При обмене валюты укажите, сколько отдали и сколько получили: например, 8 750 сом и 100 долларов.',
+    onSave: async (v) => {
+      const amount = round2(parseNum(v.amount));
+      if (!(amount > 0)) return 'Введите сумму больше нуля.';
+      let toAmount = 0;
+      if (v.toAmount !== '') {
+        toAmount = round2(parseNum(v.toAmount));
+        if (!(toAmount > 0)) return 'Сумма в другой валюте должна быть больше нуля. Оставьте поле пустым, если валюта та же.';
+      }
+      if (v.from === v.to && !toAmount) return 'Выберите разные счета. Один и тот же счёт подходит только для обмена валюты.';
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(v.date)) return 'Выберите дату.';
+      const rate = v.currency === 'USD' ? (t && t.currency === 'USD' ? t.rate : S.settings.usdRate) : 1;
+      const next = Object.assign({}, t || { id: uid(), ts: Date.now() }, {
+        type: 'transfer', amount, currency: v.currency, rate, amountKgs: round2(amount * rate),
+        accountId: v.from, toAccountId: v.to, date: v.date, note: v.note,
+      });
+      delete next.toAmount; delete next.toCurrency; delete next.categoryId;
+      if (toAmount) { next.toAmount = toAmount; next.toCurrency = v.currency === 'USD' ? 'KGS' : 'USD'; }
+      await dbPut('tx', next);
+      if (t) S.tx[S.tx.indexOf(t)] = next; else S.tx.push(next);
+      refresh();
+      toast(t ? 'Изменения сохранены' : 'Перевод записан: ' + money(amount, v.currency));
+    },
+    deleteLabel: 'Удалить перевод',
+    onDelete: t ? () => removeTx(t, 'Перевод удалён') : null,
   });
 }
 
@@ -500,8 +761,9 @@ function shiftCursor(dir) {
 function renderStats() {
   const v = $('view-stats');
   const { from, to, label, atEnd } = periodRange();
-  const list = S.tx.filter((t) => t.date >= from && t.date <= to);
+  const list = expenses().filter((t) => t.date >= from && t.date <= to);
   const total = sumKgs(list);
+  const incomeSum = sumKgs(S.tx.filter((t) => t.type === 'income' && t.date >= from && t.date <= to));
   const usd = round2(list.filter((t) => t.currency === 'USD').reduce((a, t) => a + t.amount, 0));
   const sub = [];
   if (usd) sub.push('в долларах ' + money(usd, 'USD'));
@@ -556,12 +818,13 @@ function renderStats() {
       <div class="hole"><b class="total${totalText.length > 9 ? ' long' : ''}">${totalText}${NBSP}с</b><small>${list.length ? plural(list.length, ['расход', 'расхода', 'расходов']) : 'расходов нет'}</small></div>
     </div>
     <div class="total-sub">${esc(sub.join(', '))}</div>
+    ${incomeSum ? `<div class="income-line">Доходы за период: <b>+${money(incomeSum, 'KGS')}</b></div>` : ''}
     ${list.length ? `
       <h2>По категориям</h2>
       <div class="card">${catRows}</div>
       <h2>По счетам</h2>
       <div class="card">${accRows}</div>
-    ` : '<div class="empty">За этот период ничего не записано.</div>'}
+    ` : '<div class="empty">За этот период расходов нет.</div>'}
   `;
 }
 function plural(n, forms) {
@@ -602,9 +865,15 @@ function renderSettings() {
       <button type="button" class="row" data-cat-add><span class="mid"><span class="t">+ Добавить категорию</span></span></button>
     </div>
 
+    <h2>Категории доходов</h2>
+    <div class="card">
+      ${activeCategories('income').sort((a, b) => a.order - b.order).map((c) => `<button type="button" class="row" data-edit-cat="${esc(c.id)}"><span class="em" style="--c:${catColor(c)}">${esc(c.emoji || '•')}</span><span class="mid"><span class="t">${esc(c.name)}</span></span><span class="chev">Изменить</span></button>`).join('')}
+      <button type="button" class="row" data-cat-add="income"><span class="mid"><span class="t">+ Добавить категорию дохода</span></span></button>
+    </div>
+
     <h2>Выписка из банка</h2>
     <button type="button" class="btn light" data-statement>Импорт выписки МБАНК</button>
-    <p class="hint">В приложении МБАНК сформируйте выписку по счёту в формате Excel (.xls) и выберите её здесь. Перед сохранением вы увидите список расходов и сможете поправить категории. Файл никуда не отправляется.</p>
+    <p class="hint">В приложении МБАНК сформируйте выписку по счёту в формате Excel (.xls) и выберите её здесь. Перед сохранением вы увидите список операций и сможете поправить категории. Зачисления попадут в доходы. Файл никуда не отправляется.</p>
 
     <h2>Резервная копия</h2>
     ${stale ? '<div class="warn">Данные хранятся только в этом телефоне. Сохраните копию, чтобы не потерять их.</div>' : ''}
@@ -655,8 +924,8 @@ function editAccount(id) {
     deleteLabel: 'Удалить счёт',
     onDelete: a ? async () => {
       if (activeAccounts().length <= 1) { sheetError('Должен остаться хотя бы один счёт.'); return false; }
-      const used = S.tx.some((t) => t.accountId === a.id);
-      if (!confirm(used ? `Удалить счёт «${a.name}»? Прошлые расходы по нему останутся в истории.` : `Удалить счёт «${a.name}»?`)) return false;
+      const used = S.tx.some((t) => t.accountId === a.id || t.toAccountId === a.id);
+      if (!confirm(used ? `Удалить счёт «${a.name}»? Прошлые операции по нему останутся в истории.` : `Удалить счёт «${a.name}»?`)) return false;
       if (used) { a.archived = true; await dbPut('accounts', a); }
       else { await dbDel('accounts', a.id); S.accounts = S.accounts.filter((x) => x !== a); }
       if (S.settings.account === a.id) await setSetting('account', activeAccounts()[0].id);
@@ -665,22 +934,24 @@ function editAccount(id) {
   });
 }
 
-function editCategory(id) {
+function editCategory(id, newKind) {
   const c = id ? S.categories.find((x) => x.id === id) : null;
+  const kind = c ? catKind(c) : newKind === 'income' ? 'income' : 'expense';
   openSheet({
-    title: c ? 'Категория' : 'Новая категория',
+    title: c ? (kind === 'income' ? 'Категория дохода' : 'Категория') : kind === 'income' ? 'Новая категория дохода' : 'Новая категория',
     saveLabel: c ? 'Сохранить' : 'Добавить категорию',
     fields: [
-      { name: 'name', label: 'Название', type: 'text', value: c ? c.name : '', maxlength: 20, placeholder: 'Например, Бензин' },
-      { name: 'emoji', label: 'Значок (эмодзи)', type: 'text', value: c ? c.emoji : '', maxlength: 8, placeholder: '⛽' },
+      { name: 'name', label: 'Название', type: 'text', value: c ? c.name : '', maxlength: 20, placeholder: kind === 'income' ? 'Например, Подработка' : 'Например, Бензин' },
+      { name: 'emoji', label: 'Значок (эмодзи)', type: 'text', value: c ? c.emoji : '', maxlength: 8, placeholder: kind === 'income' ? '💵' : '⛽' },
       { name: 'color', label: 'Цвет', type: 'swatches', value: c ? catColor(c) : PALETTE[S.categories.length % PALETTE.length], options: PALETTE },
     ],
     onSave: async (v) => {
       if (!v.name) return 'Введите название категории.';
-      if (activeCategories().some((x) => x !== c && x.name.toLowerCase() === v.name.toLowerCase())) return 'Такая категория уже есть.';
+      if (S.categories.some((x) => !x.archived && x !== c && x.name.toLowerCase() === v.name.toLowerCase())) return 'Такая категория уже есть.';
       if (c) { c.name = v.name; c.emoji = v.emoji; c.color = v.color; await dbPut('categories', c); }
       else {
         const n = { id: uid(), name: v.name, emoji: v.emoji, color: v.color, order: Math.max(-1, ...S.categories.map((x) => x.order)) + 1 };
+        if (kind === 'income') n.kind = 'income';
         await dbPut('categories', n);
         S.categories.push(n);
       }
@@ -688,9 +959,9 @@ function editCategory(id) {
     },
     deleteLabel: 'Удалить категорию',
     onDelete: c ? async () => {
-      if (activeCategories().length <= 1) { sheetError('Должна остаться хотя бы одна категория.'); return false; }
+      if (activeCategories(kind).length <= 1) { sheetError('Должна остаться хотя бы одна категория.'); return false; }
       const used = S.tx.some((t) => t.categoryId === c.id);
-      if (!confirm(used ? `Удалить категорию «${c.name}»? Прошлые расходы по ней останутся в истории.` : `Удалить категорию «${c.name}»?`)) return false;
+      if (!confirm(used ? `Удалить категорию «${c.name}»? Прошлые записи по ней останутся в истории.` : `Удалить категорию «${c.name}»?`)) return false;
       if (used) { c.archived = true; await dbPut('categories', c); }
       else { await dbDel('categories', c.id); S.categories = S.categories.filter((x) => x !== c); }
       refresh();
@@ -730,7 +1001,7 @@ async function exportBackup() {
 }
 
 function validBackup(d) {
-  const okTx = (t) => t && typeof t.id === 'string' && typeof t.amount === 'number' && t.amount > 0 &&
+  const okTx = (t) => t && typeof t.id === 'string' && typeof t.amount === 'number' && (t.amount > 0 || (t.type === 'adjust' && t.amount === 0)) &&
     typeof t.amountKgs === 'number' && /^\d{4}-\d{2}-\d{2}$/.test(t.date) && (t.currency === 'KGS' || t.currency === 'USD');
   const okNamed = (x) => x && typeof x.id === 'string' && typeof x.name === 'string';
   return d && d.app === 'expense-tracker' && Array.isArray(d.tx) && Array.isArray(d.accounts) && Array.isArray(d.categories) &&
@@ -741,7 +1012,7 @@ async function importBackup(file) {
   let d;
   try { d = JSON.parse(await file.text()); } catch (e) { d = null; }
   if (!validBackup(d)) { toast('Это не файл копии этого приложения'); return; }
-  const msg = `В файле ${plural(d.tx.length, ['расход', 'расхода', 'расходов'])}. ` +
+  const msg = `В файле ${plural(d.tx.length, ['запись', 'записи', 'записей'])}. ` +
     (S.tx.length ? `Сейчас в приложении ${S.tx.length}. Текущие данные будут заменены данными из файла. Продолжить?` : 'Восстановить?');
   if (!confirm(msg)) return;
   const rate = d.settings && d.settings.usdRate > 0 ? d.settings.usdRate : S.settings.usdRate;
@@ -764,6 +1035,7 @@ async function importBackup(file) {
     mark(t, 'settings', 'merchantRules');
     t.objectStore('settings').put({ key: 'lastBackup', value: Date.now() });
   });
+  await dbPutRaw('settings', { key: 'incomeSeeded', value: false }); /* в старых копиях нет категорий доходов */
   await load();
   refresh();
   syncKick();
@@ -774,13 +1046,14 @@ async function importBackup(file) {
 function refresh() {
   renderAdd();
   if (S.tab === 'list') renderList();
+  if (S.tab === 'accounts') renderAccounts();
   if (S.tab === 'stats') renderStats();
   if (S.tab === 'settings') renderSettings();
 }
 function showTab(tab) {
   if (WIDE.matches && tab === 'add') tab = 'list';
   S.tab = tab;
-  for (const name of ['add', 'list', 'stats', 'settings']) $('view-' + name).hidden = name !== tab;
+  for (const name of ['add', 'list', 'accounts', 'stats', 'settings']) $('view-' + name).hidden = name !== tab;
   document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === tab));
   if (tab === 'list') S.listLimit = 150;
   if (tab === 'stats') { S.cursor = todayStr(); S.openCat = ''; }
@@ -813,6 +1086,15 @@ $('accounts').addEventListener('click', async (e) => {
   if (e.target.closest('[data-acc-add]')) return editAccount(null);
   const b = e.target.closest('[data-acc]');
   if (b) { await setSetting('account', b.dataset.acc); renderAdd(); }
+});
+$('kind-chip').addEventListener('click', () => { S.kind = S.kind === 'income' ? 'expense' : 'income'; renderAdd(); });
+$('view-accounts').addEventListener('click', (e) => {
+  const t = e.target;
+  let m;
+  if ((m = t.closest('[data-reconcile]'))) reconcile(m.dataset.reconcile);
+  else if (t.closest('[data-transfer]')) editTransfer(null);
+  else if (t.closest('[data-acc-add]')) editAccount(null);
+  else if ((m = t.closest('[data-acc-open]'))) { S.filterAcc = m.dataset.accOpen; S.query = ''; showTab('list'); }
 });
 $('currency').addEventListener('click', async (e) => {
   const b = e.target.closest('[data-cur]');
@@ -852,7 +1134,7 @@ $('view-settings').addEventListener('click', (e) => {
   if (t.closest('[data-rate]')) editRate();
   else if (t.closest('[data-acc-add]')) editAccount(null);
   else if ((m = t.closest('[data-edit-acc]'))) editAccount(m.dataset.editAcc);
-  else if (t.closest('[data-cat-add]')) editCategory(null);
+  else if ((m = t.closest('[data-cat-add]'))) editCategory(null, m.dataset.catAdd);
   else if ((m = t.closest('[data-edit-cat]'))) editCategory(m.dataset.editCat);
   else if (t.closest('[data-update]')) checkUpdate();
   else if ((m = t.closest('[data-cloud]'))) window.Sync.action(m.dataset.cloud);

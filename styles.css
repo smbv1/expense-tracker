@@ -311,3 +311,28 @@ button.bar-row:active { background: var(--surface2); }
 .row .s.bad { color: var(--danger); }
 #cloud-box .hint { margin-bottom: 4px; }
 .sheet .hint { margin: 4px 4px 14px; }
+
+/* ---------- версия 1.6: счета, доходы, переводы ---------- */
+:root { --plus: #7BD88F; }
+.acc-balance { color: var(--muted); font-size: 13.5px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.kind-chip { padding: 0 12px; }
+.kind-chip.income { background: var(--plus); color: #06250F; }
+.amount.income #amount-num { color: var(--plus); }
+.amount.income.zero #amount-num { color: var(--muted); }
+.row .sum.plus, .income-line b { color: var(--plus); }
+.row .sum.muted { color: var(--muted); }
+.row .sum.neg { color: var(--danger); }
+.row .sum small.usd, .total-card b.usd { color: var(--usd); }
+.income-line { text-align: center; color: var(--muted); font-size: 14.5px; margin-top: 6px; }
+.income-line b { font-family: var(--round); font-variant-numeric: tabular-nums; }
+.total-card { background: var(--surface); border-radius: 16px; padding: 14px 16px 16px; margin-bottom: 12px; }
+.total-card small { display: block; color: var(--muted); font-size: 13.5px; }
+.total-card b { display: block; font-family: var(--round); font-size: 32px; line-height: 1.2; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.total-card b.usd { font-size: 24px; }
+.total-card b.none { font-size: 20px; color: var(--muted); padding-top: 4px; }
+.acc-row { gap: 10px; }
+.acc-row .mid { text-align: left; align-self: stretch; display: flex; flex-direction: column; justify-content: center; }
+.acc-row .chip { background: var(--surface2); color: var(--ink); height: 36px; padding: 0 12px; font-size: 14px; }
+.tabs button { min-width: 0; }
+@media (max-width: 380px) { .tabs button { font-size: 10.5px; } }
+.imp-row .sum.plus { color: var(--plus); }

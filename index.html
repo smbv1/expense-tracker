@@ -34,11 +34,13 @@
     </div>
 
     <div class="amount-zone">
+      <div id="acc-balance" class="acc-balance" hidden></div>
       <div id="amount" class="amount" aria-live="polite"><span id="amount-num">0</span><span id="amount-cur" class="cur">с</span></div>
       <button type="button" id="rate-line" class="rate-line" hidden></button>
     </div>
 
     <div class="meta">
+      <button type="button" id="kind-chip" class="date-chip kind-chip" aria-label="Расход или доход. Нажмите, чтобы переключить">Расход</button>
       <label class="date-chip" id="date-chip">
         <span id="date-label">Сегодня</span>
         <input type="date" id="date-input" aria-label="Дата расхода">
@@ -59,6 +61,7 @@
   </section>
 
   <section id="view-list" class="view scroll" hidden aria-label="История"></section>
+ <section id="view-accounts" class="view scroll" hidden aria-label="Счета"></section>
   <section id="view-stats" class="view scroll" hidden aria-label="Аналитика"></section>
   <section id="view-settings" class="view scroll" hidden aria-label="Настройки"></section>
 </main>
@@ -66,6 +69,7 @@
 <nav id="tabs" class="tabs" aria-label="Разделы">
   <button type="button" data-tab="add" class="on"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg><span>Ввод</span></button>
   <button type="button" data-tab="list"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 7h12M8 12h12M8 17h12"/><circle cx="4" cy="7" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="17" r="1"/></svg><span>История</span></button>
+  <button type="button" data-tab="accounts"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="18" height="13" rx="3"/><path d="M3 10h18M16 15h2"/></svg><span>Счета</span></button>
   <button type="button" data-tab="stats"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 9 9h-9z"/><path d="M15 3.5A9 9 0 0 1 20.5 9H15z"/></svg><span>Аналитика</span></button>
   <button type="button" data-tab="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg><span>Ещё</span></button>
 </nav>
@@ -82,7 +86,7 @@
     <h3>Импорт выписки</h3>
     <p id="import-info" class="hint"></p>
     <div class="imp-tools">
-      <label class="imp-acc"><span>На счёт</span><select id="import-account"></select></label>
+      <label class="imp-acc"><span>Счёт</span><select id="import-account"></select></label>
       <button type="button" id="import-toggle" class="chip">Снять все</button>
     </div>
   </header>
