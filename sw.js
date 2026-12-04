@@ -1,6 +1,6 @@
 /* Офлайн-кэш: отдаём из кэша сразу, в фоне подтягиваем свежую версию.
    VERSION менять вместе с APP_VERSION в app.js: смена версии заставляет телефоны скачать новые файлы. */
-const VERSION = '1.5';
+const VERSION = '1.6';
 const CACHE = 'rashody-' + VERSION;
 const ASSETS = [
   './', 'index.html', 'styles.css', 'app.js', 'import.js', 'sync.js', 'vendor/xlsx.core.min.js', 'manifest.webmanifest',

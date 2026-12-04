@@ -144,7 +144,7 @@ window.Sync = (() => {
         if (rIds.has(x.id)) continue;
         const twin = !x.archived && byName.get(String(x.name || '').trim().toLowerCase());
         if (twin) { idMap[x.id] = twin; drop[t].push(x.id); }
-        else if (pristine) drop[t].push(x.id); /* стартовый набор нового устройства уступает облачному */
+        else if (pristine && !/^inc-/.test(x.id)) drop[t].push(x.id); /* стартовый набор нового устройства уступает облачному */
       }
     }
 
@@ -158,9 +158,9 @@ window.Sync = (() => {
         drop[s].forEach((id) => { t.objectStore(s).delete(id); t.objectStore('outbox').delete(s + '|' + id); ob.delete(s + '|' + id); });
       }
       for (const x of S.tx) {
-        const c = idMap[x.categoryId], a = idMap[x.accountId];
-        if (!c && !a) continue;
-        const next = Object.assign({}, x, c ? { categoryId: c } : {}, a ? { accountId: a } : {});
+        const c = idMap[x.categoryId], a = idMap[x.accountId], a2 = idMap[x.toAccountId];
+        if (!c && !a && !a2) continue;
+        const next = Object.assign({}, x, c ? { categoryId: c } : {}, a ? { accountId: a } : {}, a2 ? { toAccountId: a2 } : {});
         t.objectStore('tx').put(next);
         mark(t, 'tx', x.id, false, now);
         ob.set('tx|' + x.id, true);

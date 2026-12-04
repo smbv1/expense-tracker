@@ -40,7 +40,17 @@ MB.parseRows = (rows) => {
       op: String(r[cOp] || '').trim(),
     });
   }
-  return { currency: currency || 'KGS', ops };
+  /* остаток на конец периода из подвала выписки: число в той же строке, что и подпись */
+  let closing = null;
+  for (const r of rows) {
+    const at = r.findIndex((c) => /на конец периода/i.test(String(c)));
+    if (at < 0) continue;
+    const nums = r.filter((c, i) => i !== at && /^-?\d[\d\s\u00a0]*([.,]\d+)?$/.test(String(c).trim()));
+    const inCell = String(r[at]).match(/на конец периода\D*(-?\d[\d\s\u00a0]*(?:[.,]\d+)?)/i);
+    if (nums.length) closing = MB.num(nums[nums.length - 1]);
+    else if (inCell) closing = MB.num(inCell[1]);
+  }
+  return { currency: currency || 'KGS', ops, closing };
 };
 
 /* ---------- что это за операция ---------- */
@@ -52,11 +62,20 @@ MB.clean = (s) => String(s || '')
   .replace(/\s+/g, ' ').trim()
   .replace(/^([^"]*)"([^"]*)$/, '$1$2');
 
-/* возвращает { skip: 'причина' } или { merchant, kind: 'purchase' | 'transfer' | 'fee' } */
+/* возвращает { skip: 'причина' } или { merchant, kind }, где kind:
+   'purchase' | 'transfer' | 'fee' — списания (расходы),
+   'income' | 'refund' — зачисления (доходы),
+   'own' — перевод между своими счетами (не расход и не доход), flow: 'out' | 'in' */
 MB.describe = (o) => {
   const op = o.op;
-  if (!(o.debit > 0)) return { skip: /возврат/i.test(op) ? 'возврат' : 'зачисление' };
-  if (/^Перевод между счетами/i.test(op)) return { skip: 'между своими счетами' };
+  if (!(o.debit > 0)) {
+    if (!(o.credit > 0)) return { skip: 'без суммы' };
+    if (/^Перевод между счетами/i.test(op)) return { merchant: 'Перевод между своими счетами', kind: 'own', flow: 'in' };
+    if (/возврат/i.test(op)) return { merchant: 'Возврат платежа', kind: 'refund', flow: 'in' };
+    const who = MB.clean(o.who);
+    return { merchant: who ? 'От: ' + who : MB.clean(op).slice(0, 60) || 'Зачисление', kind: 'income', flow: 'in', salary: /зарплат|заработн|salary|аванс/i.test(op + ' ' + o.who) };
+  }
+  if (/^Перевод между счетами/i.test(op)) return { merchant: 'Перевод между своими счетами', kind: 'own', flow: 'out' };
   if (/^Комиссия/i.test(op)) return { merchant: 'Комиссия банка', kind: 'fee' };
   if (/^Перевод по номеру телефона/i.test(op)) return { merchant: 'Перевод: ' + (o.who || 'по номеру телефона'), kind: 'transfer' };
 
@@ -127,14 +146,18 @@ MB.buildItems = (parsed) => {
   for (const o of parsed.ops) {
     const d = MB.describe(o);
     if (d.skip) { skipped[d.skip] = (skipped[d.skip] || 0) + 1; continue; }
-    const base = `${o.date} ${o.time}|${o.debit.toFixed(2)}|${o.op}`;
+    const flow = d.flow || 'out';
+    const amount = flow === 'in' ? o.credit : o.debit;
+    /* отпечаток списаний не менялся с версии 1.4, чтобы старые импорты не задвоились */
+    const base = `${o.date} ${o.time}|${flow === 'in' ? 'C' : ''}${amount.toFixed(2)}|${o.op}`;
     seen[base] = (seen[base] || 0) + 1;
     items.push({
-      date: o.date, time: o.time, amount: o.debit, merchant: d.merchant, kind: d.kind,
+      date: o.date, time: o.time, amount, merchant: d.merchant, kind: d.kind, flow, salary: !!d.salary,
       mkey: MB.key(d.merchant), importKey: 'mb' + MB.hash(base) + '#' + seen[base],
     });
   }
-  return { currency: parsed.currency, items, skipped };
+  const lastDate = parsed.ops.reduce((m, o) => (o.date > m ? o.date : m), '');
+  return { currency: parsed.currency, items, skipped, closing: parsed.closing == null ? null : parsed.closing, lastDate };
 };
 
 if (typeof module !== 'undefined') module.exports = MB;
@@ -154,7 +177,13 @@ if (typeof document !== 'undefined') (function () {
     });
   }
 
-  const catByName = (name) => S.categories.find((c) => !c.archived && c.name.toLowerCase() === name.toLowerCase());
+  const catByName = (name) => S.categories.find((c) => !c.archived && catKind(c) === 'expense' && c.name.toLowerCase() === name.toLowerCase());
+  const isIncome = (it) => it.kind === 'income' || it.kind === 'refund';
+  const incomeCat = (it) => {
+    const list = activeCategories('income').sort((a, b) => a.order - b.order);
+    const want = it.kind === 'refund' ? 'inc-refund' : it.salary ? 'inc-salary' : 'inc-other';
+    return (list.find((c) => c.id === want) || list[list.length - 1] || {}).id || '';
+  };
 
   async function start(file) {
     try {
@@ -176,22 +205,28 @@ if (typeof document !== 'undefined') (function () {
     const all = built.items;
     const items = all.filter((it) => !have.has(it.importKey));
     const manual = S.tx.filter((t) => !t.importKey && t.currency === built.currency);
+    const typeOf = (it) => (it.kind === 'own' ? 'transfer' : isIncome(it) ? 'income' : 'expense');
     for (const it of items) {
+      it.dup = manual.some((t) => txType(t) === typeOf(it) && t.date === it.date && Math.abs(t.amount - it.amount) < 0.005);
+      it.on = !it.dup;
+      if (it.kind === 'own') { it.cat = ''; continue; }
+      if (isIncome(it)) { it.cat = incomeCat(it); continue; }
       const ruled = rules[it.mkey] && S.categories.find((c) => c.id === rules[it.mkey] && !c.archived);
       const guess = MB.guessCategoryName(it.merchant, it.kind);
       const existing = catByName(guess);
       it.cat = ruled ? ruled.id : existing ? existing.id : MB.NEW_CATEGORIES[guess] ? 'new:' + guess : (catByName('Другое') || activeCategories()[0]).id;
-      it.dup = manual.some((t) => t.date === it.date && Math.abs(t.amount - it.amount) < 0.005);
-      it.on = !it.dup;
     }
     const mb = activeAccounts().find((a) => /м\s?банк|mbank/i.test(a.name));
     ctx = {
       currency: built.currency, items, skipped: built.skipped, already: all.length - items.length,
+      closing: built.closing, lastDate: built.lastDate,
       accountId: (mb || accById(S.settings.account) || activeAccounts()[0]).id,
     };
     if (!items.length) {
+      const c = ctx;
       ctx = null;
-      toast(all.length ? 'Все расходы из этой выписки уже импортированы' : 'В выписке нет списаний');
+      if (all.length && offerClosing(c)) return;
+      toast(all.length ? 'Все операции из этой выписки уже импортированы' : 'В выписке нет операций');
       return;
     }
     render();
@@ -207,18 +242,57 @@ if (typeof document !== 'undefined') (function () {
       extra.map((n) => `<option value="new:${esc(n)}"${'new:' + n === selected ? ' selected' : ''}>${esc(MB.NEW_CATEGORIES[n] + ' ' + n)} (новая)</option>`).join('');
   }
 
+  function incomeOptions(selected) {
+    return activeCategories('income').sort((a, b) => a.order - b.order).map((c) =>
+      `<option value="${esc(c.id)}"${c.id === selected ? ' selected' : ''}>${esc((c.emoji ? c.emoji + ' ' : '') + c.name)}</option>`).join('');
+  }
+  /* второй счёт для перевода между своими счетами */
+  function ownOptions(it) {
+    const dir = it.flow === 'in' ? 'со счёта' : 'на счёт';
+    return `<option value=""${it.cat ? '' : ' selected'}>🔁 Счёт вне приложения</option>` +
+      activeAccounts().filter((a) => a.id !== ctx.accountId).map((a) =>
+        `<option value="${esc(a.id)}"${a.id === it.cat ? ' selected' : ''}>🔁 ${dir} «${esc(a.name)}»</option>`).join('');
+  }
+
+  /* после импорта: остаток по выписке против остатка в приложении на ту же дату */
+  function offerClosing(c) {
+    if (c.closing == null || !c.lastDate) return false;
+    const acc = S.accounts.find((a) => a.id === c.accountId);
+    if (!acc) return false;
+    const mine = accBalance(c.accountId, balances(c.lastDate))[c.currency];
+    const delta = round2(c.closing - mine);
+    if (!delta) return false;
+    const d = c.lastDate.slice(8, 10) + '.' + c.lastDate.slice(5, 7) + '.' + c.lastDate.slice(0, 4);
+    openSheet({
+      title: 'Сверить остаток по выписке?',
+      saveLabel: 'Сверить по выписке',
+      fields: [],
+      note: `По выписке на конец периода (${d}) на счёте ${money(c.closing, c.currency)}. В приложении по счёту «${acc.name}» на эту дату ${money(mine, c.currency)}. ` +
+        `Разница ${signed(delta, c.currency)} запишется как «Сверка остатка» и не попадёт в расходы и доходы.`,
+      onSave: async () => {
+        const x = adjustTx(c.accountId, c.currency, delta, c.lastDate, 'По выписке МБАНК');
+        const [y, m, dd] = c.lastDate.split('-').map(Number);
+        x.ts = new Date(y, m - 1, dd, 23, 59, 59).getTime();
+        await saveTxs([x]);
+        refresh();
+        toast('Остаток сверен с выпиской: ' + money(accBalance(c.accountId)[c.currency], c.currency));
+      },
+    });
+    return true;
+  }
+
   function render() {
     const sk = Object.entries(ctx.skipped).map(([k, n]) => `${k}: ${n}`);
     if (ctx.already) sk.unshift('уже импортировано: ' + ctx.already);
-    $('import-info').textContent = `Найдено ${plural(ctx.items.length, ['расход', 'расхода', 'расходов'])}.` + (sk.length ? ' Пропущено: ' + sk.join(', ') + '.' : '');
+    $('import-info').textContent = `Найдено ${plural(ctx.items.length, ['операция', 'операции', 'операций'])}.` + (sk.length ? ' Пропущено: ' + sk.join(', ') + '.' : '');
     $('import-account').innerHTML = activeAccounts().map((a) => `<option value="${esc(a.id)}"${a.id === ctx.accountId ? ' selected' : ''}>${esc(a.name)}</option>`).join('');
     $('import-list').innerHTML = ctx.items.map((it, i) => {
       const d = it.date.slice(8, 10) + '.' + it.date.slice(5, 7);
       return `<div class="imp-row${it.on ? '' : ' off'}" data-i="${i}">
         <label class="imp-check"><input type="checkbox" data-i="${i}"${it.on ? ' checked' : ''} aria-label="Импортировать ${esc(it.merchant)}"><i></i></label>
         <div class="mid"><span class="t">${esc(it.merchant)}</span><span class="s">${d}, ${it.time}${it.dup ? ', <b>возможно, уже введён вручную</b>' : ''}</span></div>
-        <div class="sum">${money(it.amount, ctx.currency)}</div>
-        <select data-i="${i}" aria-label="Категория">${catOptions(it.cat)}</select>
+        <div class="sum${it.flow === 'in' ? ' plus' : ''}">${it.flow === 'in' ? '+' : ''}${money(it.amount, ctx.currency)}</div>
+        <select data-i="${i}" aria-label="${it.kind === 'own' ? 'Второй счёт' : 'Категория'}">${it.kind === 'own' ? ownOptions(it) : isIncome(it) ? incomeOptions(it.cat) : catOptions(it.cat)}</select>
       </div>`;
     }).join('');
     renderFooter();
@@ -226,10 +300,14 @@ if (typeof document !== 'undefined') (function () {
 
   function renderFooter() {
     const on = ctx.items.filter((it) => it.on);
-    const sum = on.reduce((a, it) => a + it.amount, 0);
+    const sum = (f) => on.filter(f).reduce((a, it) => a + it.amount, 0);
+    const exp = sum((it) => it.flow !== 'in' && it.kind !== 'own'), inc = sum(isIncome);
+    const parts = [];
+    if (exp) parts.push('расходы ' + money(exp, ctx.currency));
+    if (inc) parts.push('доходы ' + money(inc, ctx.currency));
     const btn = $('import-save');
     btn.disabled = !on.length;
-    btn.textContent = on.length ? `Импортировать ${on.length} на ${money(sum, ctx.currency)}` : 'Ничего не выбрано';
+    btn.textContent = on.length ? `Импортировать ${on.length}` + (parts.length ? ': ' + parts.join(', ') : '') : 'Ничего не выбрано';
     $('import-toggle').textContent = on.length === ctx.items.length ? 'Снять все' : 'Выбрать все';
   }
 
@@ -257,15 +335,24 @@ if (typeof document !== 'undefined') (function () {
       const rate = ctx.currency === 'USD' ? S.settings.usdRate : 1;
       const rules = Object.assign({}, S.settings.merchantRules || {});
       const txs = on.map((it) => {
-        const categoryId = String(it.cat).startsWith('new:') ? created[it.cat.slice(4)] : it.cat;
-        if (it.kind === 'purchase') rules[it.mkey] = categoryId;
         const [y, m, d] = it.date.split('-').map(Number);
         const [hh, mm] = it.time.split(':').map(Number);
-        return {
+        const x = {
           id: uid(), amount: round2(it.amount), currency: ctx.currency, rate, amountKgs: round2(it.amount * rate),
-          categoryId, accountId: ctx.accountId, date: it.date, ts: new Date(y, m - 1, d, hh, mm).getTime(),
+          accountId: ctx.accountId, date: it.date, ts: new Date(y, m - 1, d, hh, mm).getTime(),
           note: it.merchant, importKey: it.importKey,
         };
+        if (it.kind === 'own') {
+          /* второй счёт может быть вне приложения: тогда меняется остаток только этого счёта */
+          const other = it.cat && it.cat !== ctx.accountId ? it.cat : '';
+          x.type = 'transfer'; x.note = '';
+          if (it.flow === 'in') { x.toAccountId = ctx.accountId; x.accountId = other; } else x.toAccountId = other;
+          return x;
+        }
+        x.categoryId = String(it.cat).startsWith('new:') ? created[it.cat.slice(4)] : it.cat;
+        if (isIncome(it)) x.type = 'income';
+        else if (it.kind === 'purchase') rules[it.mkey] = x.categoryId;
+        return x;
       });
       await dbTx(['tx', 'categories', 'settings', 'outbox'], 'readwrite', (t) => {
         newCats.forEach((c) => { t.objectStore('categories').put(c); mark(t, 'categories', c.id); });
@@ -277,9 +364,11 @@ if (typeof document !== 'undefined') (function () {
       S.categories.push(...newCats);
       S.tx.push(...txs);
       S.settings.merchantRules = rules;
+      const c = ctx;
       close();
       showTab('list');
-      toast('Импортировано: ' + plural(txs.length, ['расход', 'расхода', 'расходов']));
+      toast('Импортировано: ' + plural(txs.length, ['операция', 'операции', 'операций']));
+      offerClosing(c);
     } catch (e) {
       btn.disabled = false;
       toast('Не сохранилось: ' + (e && e.message || 'ошибка хранилища'));
@@ -297,7 +386,7 @@ if (typeof document !== 'undefined') (function () {
       /* та же категория для всех строк этого продавца в выписке */
       const list = $('import-list');
       ctx.items.forEach((x, j) => {
-        if (x.mkey !== it.mkey || x.kind !== it.kind) return;
+        if (x !== it && (x.mkey !== it.mkey || x.kind !== it.kind || x.kind === 'own' || isIncome(x))) return;
         x.cat = e.target.value;
         const sel = list.querySelector(`select[data-i="${j}"]`);
         if (sel) sel.value = x.cat;
@@ -305,7 +394,12 @@ if (typeof document !== 'undefined') (function () {
     }
     renderFooter();
   });
-  $('import-account').addEventListener('change', (e) => { if (ctx) ctx.accountId = e.target.value; });
+  $('import-account').addEventListener('change', (e) => {
+    if (!ctx) return;
+    ctx.accountId = e.target.value;
+    ctx.items.forEach((it) => { if (it.kind === 'own' && it.cat === ctx.accountId) it.cat = ''; });
+    render();
+  });
   $('import-toggle').addEventListener('click', () => {
     const all = ctx.items.every((it) => it.on);
     ctx.items.forEach((it) => { it.on = !all; });
